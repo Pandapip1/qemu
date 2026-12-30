@@ -24,8 +24,9 @@ static bool src(const RVModel *m, const RVVec *in, const RVVec *temp,
         v = in[index];
         break;
     case PVS_CONST: {
-        unsigned base = (m->chip == RV350_ID ? 512 : 1024) +
-                        (m->regs[RV_PVS_CONST_CNTL / 4] & 255);
+        unsigned base =
+            (rv_r500(m) ? RV_R500_PVS_CONST_BASE : RV_R300_PVS_CONST_BASE) +
+            (m->regs[RV_PVS_CONST_CNTL / 4] & 255);
         if (base + index >= 2048) {
             return false;
         }
@@ -55,7 +56,8 @@ int rv_pvs_execute(const RVModel *m, const RVVec input[16], RVVec output[16])
 {
     uint32_t control = m->regs[RV_PVS_CODE_CNTL_0 / 4];
     unsigned first = control & 1023, last = control >> 20 & 1023;
-    if (first > last || last >= (m->chip == RV350_ID ? 256u : 1024u)) {
+    if (first > last || last >= (rv_r500(m) ? RV_R500_PVS_INSTRUCTIONS
+                                            : RV_R300_PVS_INSTRUCTIONS)) {
         return -1;
     }
     RVVec temp[32] = {0};
