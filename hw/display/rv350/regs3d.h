@@ -111,6 +111,9 @@ enum {
 #define RV_TX_LINEAR 2u
 #define RV_TX_FILTER(f) (RV_TX_CLAMP_EDGE|(RV_TX_CLAMP_EDGE<<3)|(RV_TX_CLAMP_EDGE<<6)|((f)<<9)|((f)<<11))
 #define RV_TX_PITCH_EN (1u<<31)
+#define RV_R300_TX_PITCH_MASK 2047u
+#define RV_R500_TX_PITCH_MASK 8191u
+#define RV_R300_SCISSORS_OFFSET 1440u
 /* R500 extends texture dimensions into FORMAT2, as in Mesa
  * r300_texture_setup_format_state. US_FORMAT is R520-only. */
 #define RV_R500_TXFORMAT_MSB (1u<<14)

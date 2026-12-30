@@ -9,6 +9,12 @@ enum {PVS_DP=1,PVS_MUL=2,PVS_ADD=3,PVS_MAD=4,PVS_FRC=6,PVS_MAX=7,PVS_MIN=8,PVS_S
  * as documented by r300_reg.h and r3xx_vertprog.c's ei_math1. */
 enum {PVS_MATH=1u<<6,PVS_ME_RECIP_DX=6,PVS_ME_RECIP_SQRT_DX=8,
       PVS_ME_EXP_BASE2_FULL_DX=11,PVS_ME_LOG_BASE2_FULL_DX=12};
+enum {
+    RV_R300_PVS_INSTRUCTIONS = 256,
+    RV_R500_PVS_INSTRUCTIONS = 1024,
+    RV_R300_PVS_CONST_BASE = 512,
+    RV_R500_PVS_CONST_BASE = 1024,
+};
 enum {PVS_TEMP=0,PVS_INPUT=1,PVS_CONST=2,PVS_OUTPUT=2};
 #define PVS_SWZ(x,y,z,w) ((x)|((y)<<3)|((z)<<6)|((w)<<9))
 #define PVS_ID PVS_SWZ(0,1,2,3)

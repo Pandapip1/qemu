@@ -184,7 +184,7 @@ static unsigned color_slots(RVModel *m)
 static unsigned flat_routes(RVModel *m)
 {
     unsigned mask = 0, nc = color_slots(m);
-    bool r500 = m->chip == RV530_ID;
+    bool r500 = rv_r500(m);
     for (unsigned i = 0; i < nc; i++) {
         unsigned w = R(m, (r500 ? RV_R500_RS_INST : RV_R300_RS_INST) + 4 * i);
         mask |= 1u << ((w >> (r500 ? 18 : 17)) & (r500 ? 127 : 31));
@@ -230,7 +230,7 @@ static bool vertex(RVModel *m, unsigned idx, Vertex *v)
     if (!R(m, RV_OUT_FMT1) && !nc) {
         v->varying[0] = out[first];
     } else {
-        bool r500 = m->chip == RV530_ID;
+        bool r500 = rv_r500(m);
         unsigned count = R(m, RV_RS_INST_COUNT) + 1;
         for (unsigned i = 0; i < count; i++) {
             uint32_t inst =
@@ -769,20 +769,18 @@ static bool texture_sample_level(const RVModel *m, unsigned unit, RVVec coord,
         (mag != RV_TX_NEAREST && mag != RV_TX_LINEAR) ||
         (min != RV_TX_NEAREST && min != RV_TX_LINEAR) ||
         (filter1 & ~(RV_TX_LOD_BIAS_MASK | RV_TX_DXTC_SWIZZLE)) ||
-        ((filter1 & RV_TX_DXTC_SWIZZLE) &&
-         (m->chip != RV530_ID || !rv_tx_s3tc(f1))) ||
+        ((filter1 & RV_TX_DXTC_SWIZZLE) && (!rv_r500(m) || !rv_tx_s3tc(f1))) ||
         (f0 & ~(RV_TX_PITCH_EN | 0x03ffffffu | RV_TX_MIP_LAST(15u))) ||
         (f1 & ~(0x3fffffu | RV_TX_COORD_TYPE_MASK | 0xf8000000u)) ||
-        (f2 & ~(m->chip == RV530_ID
-                    ? (8191u | RV_R500_TXFORMAT_MSB | RV_R500_TXWIDTH_BIT11 |
-                       RV_R500_TXHEIGHT_BIT11)
-                    : 2047u)) ||
+        (f2 & ~(rv_r500(m) ? (RV_R500_TX_PITCH_MASK | RV_R500_TXFORMAT_MSB |
+                              RV_R500_TXWIDTH_BIT11 | RV_R500_TXHEIGHT_BIT11)
+                           : RV_R300_TX_PITCH_MASK)) ||
         R(m, RV_TX_OFFSET + 4 * unit) % 32 || !isfinite(coord.v[0]) ||
         !isfinite(coord.v[1])) {
         return false;
     }
     bool rgtc = rv_tx_rgtc(f1);
-    if (rgtc && (m->chip != RV530_ID ||
+    if (rgtc && (!rv_r500(m) ||
                  ((f1 & 31) == RV_TX_ATI1N) != !!(f2 & RV_R500_TXFORMAT_MSB))) {
         return false;
     }
@@ -796,9 +794,10 @@ static bool texture_sample_level(const RVModel *m, unsigned unit, RVVec coord,
         return false;
     }
 
-    unsigned w = rv_tex_width(f0, f2), h = rv_tex_height(f0, f2),
-             stride = f2 & (m->chip == RV530_ID ? 8191 : 2047),
-             pitch = (f0 & RV_TX_PITCH_EN) ? stride + 1 : w;
+    unsigned w = rv_tex_width(f0, f2), h = rv_tex_height(f0, f2);
+    unsigned stride =
+        f2 & (rv_r500(m) ? RV_R500_TX_PITCH_MASK : RV_R300_TX_PITCH_MASK);
+    unsigned pitch = (f0 & RV_TX_PITCH_EN) ? stride + 1 : w;
 
     if (type == RV_TX_COORD_CUBE && w != h) {
         return false;
@@ -1452,7 +1451,7 @@ static bool blend_state_valid(RVModel *m)
  */
 static bool rs_valid(RVModel *m)
 {
-    bool r500 = m->chip == RV530_ID;
+    bool r500 = rv_r500(m);
     unsigned ip = r500 ? RV_R500_RS_IP : RV_R300_RS_IP,
              ins = r500 ? RV_R500_RS_INST : RV_R300_RS_INST;
     uint32_t fmt = R(m, RV_OUT_FMT1),
@@ -1526,7 +1525,7 @@ static uint64_t aa_offset(RVModel *m, unsigned pitch, unsigned x, unsigned y,
 {
     unsigned block_x = x >> 2, block_y = y >> 2;
     unsigned word = 2 * sample + ((y & 3) >> 1);
-    if (m->chip == RV530_ID && (block_x & 1)) {
+    if (rv_r500(m) && (block_x & 1)) {
         word ^= 4;
     }
     return 32ULL * (8 * (2 * block_x + (block_y & 1)) +
@@ -1569,7 +1568,7 @@ static void sample_location(Target *t, unsigned sample, double *x, double *y)
 }
 static bool target_init(RVModel *m, Target *t)
 {
-    unsigned off = m->chip == RV350_ID ? 1440 : 0;
+    unsigned off = rv_r500(m) ? 0 : RV_R300_SCISSORS_OFFSET;
     uint32_t tl = R(m, RV_SC_TL), br = R(m, RV_SC_BR), ctl = R(m, RV_RB3D_CCTL),
              mask = R(m, RV_RB3D_MASK);
     unsigned aa = R(m, RV_GB_AA_CONFIG), resolve = R(m, RV_RB3D_AARESOLVE_CTL);
@@ -1584,7 +1583,7 @@ static bool target_init(RVModel *m, Target *t)
     if (!rs_valid(m) || R(m, RV_GB_ENABLE) || R(m, RV_TX_ENABLE) > 0xffffu ||
         ctl & ~(RV_RB_NO_WRITE_COMPRESSION | RV_RB_INDEPENDENT_MASK |
                 RV_RB_INDEPENDENT_FORMAT) ||
-        (m->chip != RV530_ID &&
+        (!rv_r500(m) &&
          (ctl & (RV_RB_INDEPENDENT_FORMAT | RV_RB_INDEPENDENT_MASK))) ||
         !blend_state_valid(m) || R(m, RV_RB3D_ROP) & 4 ||
         R(m, RV_FG_ALPHA) & (1u << 11) || R(m, RV_VAP_STATUS) & (1u << 8) ||
@@ -1652,7 +1651,7 @@ static bool target_init(RVModel *m, Target *t)
             }
             break;
         case RV_OUT_C4_10:
-            if (format != RV_COLOR_ARGB2101010 || m->chip != RV530_ID) {
+            if (format != RV_COLOR_ARGB2101010 || !rv_r500(m)) {
                 return false;
             }
             c->bpp = 4;
@@ -1688,7 +1687,7 @@ static bool target_init(RVModel *m, Target *t)
         }
         if (outformat >= RV_OUT_C16F &&
             (R(m, RV_RB3D_CBLEND) & RV_BLEND_ENABLE)) {
-            if (m->chip != RV530_ID || outformat != RV_OUT_C416F) {
+            if (!rv_r500(m) || outformat != RV_OUT_C416F) {
                 return false;
             }
             for (unsigned a = 0; a < 2; a++) {
@@ -1743,8 +1742,7 @@ static bool target_init(RVModel *m, Target *t)
         t->resolve_pitch = rp;
     }
     unsigned zb = R(m, RV_ZB_CNTL);
-    if (zb & ~(7u | RV_ZB_FRONT_BACK |
-               (m->chip == RV530_ID ? RV_ZB_REFMASK_BF : 0))) {
+    if (zb & ~(7u | RV_ZB_FRONT_BACK | (rv_r500(m) ? RV_ZB_REFMASK_BF : 0))) {
         return false;
     }
     if (zb & 7) {
@@ -2054,7 +2052,7 @@ static void color_write(Target *t, unsigned rt, int x, int y, unsigned sample,
             unsigned max = (1u << bits[j]) - 1;
             dst[j] = ((packed >> shift[j]) & max) / (float)max;
         }
-        if (m->chip == RV530_ID) {
+        if (rv_r500(m)) {
             unsigned reg =
                 R(m, (j == 0 || j == 1) ? RV_R500_BLEND_GB : RV_R500_BLEND_AR);
             constant[j] = ((reg >> ((j & 1) * 16)) & 1023) / 1023.f;
@@ -2124,8 +2122,8 @@ static bool pixel_samples(Target *t, int x, int y,
         return true;
     }
     FSOutputs out;
-    if (!(m->chip == RV350_ID ? fs300(m, varying, g, &out)
-                              : fs500(m, varying, g, &out))) {
+    if (!(rv_r500(m) ? fs500(m, varying, g, &out)
+                     : fs300(m, varying, g, &out))) {
         return false;
     }
     if (out.killed) {
