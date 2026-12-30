@@ -142,6 +142,8 @@ if config_all_devices.has_key('CONFIG_VIRTIO_VGA')
   endif
 endif
 
+subdir('rv350')
+
 system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
 
 modules += { 'hw-display': hw_display_modules }
