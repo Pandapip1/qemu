@@ -129,6 +129,10 @@ static inline unsigned rv_tex_height(uint32_t f0,uint32_t f2){
 #define RV_TX_MIP_FIRST(x) ((x)<<17)
 #define RV_TX_MIP_LAST(x) ((x)<<26)
 #define RV_TX_LOD_BIAS_MASK (0x3ffu<<3)
+#define RV_TX_LOD_BIAS_SHIFT 3
+#define RV_TX_LOD_BIAS_BITS 10
+#define RV_TX_LOD_BIAS_SIGN (1u << (RV_TX_LOD_BIAS_BITS - 1))
+#define RV_TX_LOD_BIAS_FRAC_BITS 5
 #define RV_TX_X8 0u
 #define RV_TX_X16 1u
 #define RV_TX_RG8 3u

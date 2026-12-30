@@ -399,8 +399,10 @@ static bool texture_sample(const RVModel*m,unsigned unit,RVVec coord,float rho,R
  if(first>last||mode==3||(last&&(!mode||(f0&RV_TX_PITCH_EN)))||(!last&&mode))return false;
  unsigned w=rv_tex_width(f0,R(m,RV_TX_FORMAT2+4*unit)),h=rv_tex_height(f0,R(m,RV_TX_FORMAT2+4*unit));
  unsigned depth=1u<<((f0>>22)&15);if(!(w>>last)&&!(h>>last)&&!(depth>>last))return false;
- int bias=(f1>>3)&1023;if(bias&512)bias-=1024;
- float lod=log2f(fmaxf(rho,1e-20f))+bias/32.f;
+ unsigned bias_field = (f1 & RV_TX_LOD_BIAS_MASK) >> RV_TX_LOD_BIAS_SHIFT;
+ int bias = (int)(bias_field ^ RV_TX_LOD_BIAS_SIGN) - (int)RV_TX_LOD_BIAS_SIGN;
+ float lod = log2f(fmaxf(rho, FLT_MIN)) +
+             bias / (float)(1u << RV_TX_LOD_BIAS_FRAC_BITS);
  bool linear=((first||lod>0)?(f>>11)&3:(f>>9)&3)==RV_TX_LINEAR;
  lod=fmaxf(first,fminf(last,lod));
  unsigned level=mode==2?(unsigned)lod:(unsigned)floorf(lod+.5f);
