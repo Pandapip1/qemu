@@ -81,15 +81,32 @@ enum {
 #define RV_GA_FLAT_COLOR(n) ((n)==1?5u:0x55u)
 #define RV_GA_PROVOKE_SECOND (1u<<16)
 
+#define RV_3D_DRAW_VBUF 0x28u
+#define RV_3D_DRAW_IMMD 0x29u
+#define RV_3D_DRAW_INDX 0x2au
 #define RV_3D_LOAD_VBPNTR 0x2fu
+#define RV_3D_CLEAR_ZMASK 0x32u
 #define RV_3D_DRAW_VBUF_2 0x34u
+#define RV_3D_DRAW_IMMD_2 0x35u
 #define RV_3D_DRAW_INDX_2 0x36u
+#define RV_3D_CLEAR_HIZ 0x37u
+#define RV_3D_CLEAR_CMASK 0x38u
 #define RV_INDX_BUFFER 0x33u
-#define RV_INDEX_PORT ((1u<<31)|(0x2040u>>2))
+#define RV_VAP_PORT_IDX0 0x2040u
+#define RV_INDX_BUFFER_ONE_REG_WR (1u << 31)
+#define RV_INDEX_PORT (RV_INDX_BUFFER_ONE_REG_WR | (RV_VAP_PORT_IDX0 >> 2))
+#define RV_INDX_BUFFER_SKIP_SHIFT 16
+#define RV_INDX_BUFFER_SKIP_MASK 7u
+#define RV_INDX_BUFFER_DEST_MASK 0x1fffu
+#define RV_INDX_BUFFER_SIZE_MASK 0x7fffffu
+#define RV_INDX_BUFFER_DWORDS 3u
 #define RV_INDEX_32 (1u<<11)
 #define RV_INDEX16_BITS 16u
 #define RV_INDEX16_MASK 0xffffu
 #define RV_INDICES16_PER_DWORD 2u
+#define RV_VTX_FMT_DWORDS 1u
+#define RV_CLEAR_PACKET_DWORDS 3u
+#define RV_CLEAR_COUNT_MASK 0x3fffu
 #define RV_PACKET3(op,n) (0xc0000000u|(((uint32_t)(n)-1)<<16)|((op)<<8))
 #define RV_PRIM_POINTS 1u
 #define RV_PRIM_LINES 2u
@@ -104,6 +121,7 @@ enum {
 #define RV_DX_CLIP (1u<<22)
 #define RV_PRIM_LIST (2u<<4)
 #define RV_PRIM_INDICES (1u<<4)
+#define RV_PRIM_EMBEDDED (3u << 4)
 #define RV_MAX_INDEX 0xffffffu
 /* Common R300/R500 TMU encoding (Mesa r300_reg.h). */
 #define RV_TX_REPEAT 0u

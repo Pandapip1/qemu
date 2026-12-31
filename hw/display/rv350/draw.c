@@ -34,6 +34,8 @@ typedef struct {
     const uint32_t *indices;
     unsigned index_words;
     bool index32;
+    const uint32_t *vertices;
+    unsigned vertex_words;
 } Stream;
 typedef struct {
     RVVec color[RV_MAX_RTS];
@@ -98,9 +100,19 @@ static unsigned psc_dwords(unsigned type)
         return 0;
     }
 }
-static bool attribute(RVModel *m, unsigned i, unsigned index, unsigned size,
-                      uint8_t *raw)
+static bool attribute(RVModel *m, const Stream *s, unsigned i, unsigned index,
+                      unsigned offset, unsigned size, uint8_t *raw)
 {
+    if (s->vertices) {
+        uint64_t at = (uint64_t)index * R(m, RV_VTX_SIZE) + offset;
+        if (at > s->vertex_words || size > s->vertex_words - at) {
+            return false;
+        }
+        for (unsigned j = 0; j < size; j++) {
+            rv_st(raw + 4 * j, 4, s->vertices[at + j]);
+        }
+        return true;
+    }
     if (i >= m->vb_count || m->vb[i].size != size) {
         return false;
     }
@@ -108,9 +120,10 @@ static bool attribute(RVModel *m, unsigned i, unsigned index, unsigned size,
                              4ULL * m->vb[i].stride * index,
                       raw, 4 * size);
 }
-static int fetch(RVModel *m, unsigned index, RVVec in[16])
+static int fetch(RVModel *m, const Stream *s, unsigned index, RVVec in[16])
 {
     memset(in, 0, 16 * sizeof(*in));
+    unsigned offset = 0;
     bool last = false;
     for (unsigned i = 0; !last; i++) {
         if (i >= 16) {
@@ -124,10 +137,11 @@ static int fetch(RVModel *m, unsigned index, RVVec in[16])
         unsigned size = psc_dwords(type);
         uint8_t raw[16];
         if (dest >= 16 || (psc & (15u << 4)) || !size ||
-            last != (i + 1 == m->vb_count) ||
-            !attribute(m, i, index, size, raw)) {
+            (!s->vertices && last != (i + 1 == m->vb_count)) ||
+            !attribute(m, s, i, index, offset, size, raw)) {
             return -1;
         }
+        offset += size;
         RVVec v = { { 0, 0, 0, 1 } };
         if (type <= 3) {
             if (psc & (RV_PSC_SIGNED | RV_PSC_NORMALIZE)) {
@@ -223,10 +237,10 @@ static void flat_primitive(RVModel *m, Vertex *v, unsigned n, unsigned provoke)
         }
     }
 }
-static bool vertex(RVModel *m, unsigned idx, Vertex *v)
+static bool vertex(RVModel *m, const Stream *s, unsigned idx, Vertex *v)
 {
     RVVec in[16], out[16];
-    if (fetch(m, idx, in) || rv_pvs_execute(m, in, out)) {
+    if (fetch(m, s, idx, in) || rv_pvs_execute(m, in, out)) {
         return false;
     }
     *v = (Vertex){
@@ -2458,14 +2472,15 @@ static bool indexed_vertex(RVModel *m, const Stream *s, unsigned index,
     if (id < R(m, RV_VF_MIN) || id > R(m, RV_VF_MAX)) {
         return false;
     }
-    return vertex(m, id, v);
+    return vertex(m, s, id, v);
 }
 static int draw(RVModel *m, uint32_t ctl, const Stream *s)
 {
     unsigned prim = ctl & 15, n = ctl >> 16;
-    unsigned mode = s->indices ? RV_PRIM_INDICES |
-                                     (s->index32 ? RV_INDEX_32 : 0)
-                               : RV_PRIM_LIST;
+    unsigned mode = s->indices    ? RV_PRIM_INDICES |
+                                        (s->index32 ? RV_INDEX_32 : 0)
+                    : s->vertices ? RV_PRIM_EMBEDDED
+                                  : RV_PRIM_LIST;
     if ((ctl & 0xfff0) != mode || !n ||
         (prim != RV_PRIM_POINTS && prim != RV_PRIM_TRIANGLES &&
          prim != RV_PRIM_TRIANGLE_STRIP && prim != RV_PRIM_TRIANGLE_FAN &&
@@ -2596,47 +2611,99 @@ static int draw(RVModel *m, uint32_t ctl, const Stream *s)
     }
     return 0;
 }
-int rv_draw_packet(RVModel *m, unsigned op, const uint32_t *d, unsigned n)
+static int draw_vertices(RVModel *m, uint32_t ctl, const uint32_t *data,
+                         unsigned words, bool embedded)
 {
-    if (op == RV_3D_LOAD_VBPNTR) {
-        return load_vb(m, d, n);
+    Stream s = { .vertices = embedded ? data : NULL, .vertex_words = words };
+    if (!embedded && words) {
+        return -1;
     }
-    if (op == RV_3D_DRAW_VBUF_2 && n == 1) {
-        Stream s = { 0 };
-        R(m, RV_VF_CNTL) = d[0];
-        return draw(m, d[0], &s);
+    R(m, RV_VF_CNTL) = ctl;
+    return draw(m, ctl, &s);
+}
+static unsigned index_words(uint32_t ctl)
+{
+    unsigned count = ctl >> 16;
+    return ctl & RV_INDEX_32 ? count
+                             : (count + RV_INDICES16_PER_DWORD - 1) /
+                                   RV_INDICES16_PER_DWORD;
+}
+static int draw_indices(RVModel *m, uint32_t ctl, const uint32_t *data,
+                        unsigned words)
+{
+    Stream s = {
+        .indices = data,
+        .index_words = words,
+        .index32 = !!(ctl & RV_INDEX_32),
+    };
+    if (!(ctl >> 16) ||
+        (ctl & 0xfff0) != (RV_PRIM_INDICES | (ctl & RV_INDEX_32))) {
+        return -1;
     }
-    if (op == RV_3D_DRAW_INDX_2 && n == 1) {
-        if (m->pending_index_draw || !(d[0] >> 16) ||
-            (d[0] & 0xfff0) != (RV_PRIM_INDICES | (d[0] & RV_INDEX_32))) {
-            return -1;
-        }
-        R(m, RV_VF_CNTL) = d[0];
-        m->pending_index_draw = d[0];
+    R(m, RV_VF_CNTL) = ctl;
+    if (!words) {
+        m->pending_index_draw = ctl;
+        m->index_count = 0;
         return 0;
     }
-    if (op == RV_INDX_BUFFER && n == 3 && m->pending_index_draw) {
-        uint32_t ctl = m->pending_index_draw;
-        m->pending_index_draw = 0;
-        unsigned size = ctl & RV_INDEX_32 ? 4 : 2, count = ctl >> 16,
-                 words = (count * size + 3) / 4;
-        Stream s = {
-            .indices = m->index_words,
-            .index_words = words,
-            .index32 = !!(ctl & RV_INDEX_32),
-        };
-        if (d[0] != RV_INDEX_PORT || (d[1] & 3) || d[2] != words) {
-            return -1;
-        }
-        for (unsigned i = 0; i < words; i++) {
-            uint8_t w[RV_DWORD_BYTES];
-            if (!rv_mc_read(m, d[1] + (uint64_t)RV_DWORD_BYTES * i, w,
-                            sizeof(w))) {
-                return -1;
-            }
-            m->index_words[i] = rv_ld(w, sizeof(w));
-        }
-        return draw(m, ctl, &s);
+    if (words != index_words(ctl)) {
+        return -1;
     }
-    return -1;
+    return draw(m, ctl, &s);
+}
+int rv_draw_index_port(RVModel *m, uint32_t v)
+{
+    uint32_t ctl = m->pending_index_draw;
+    if (!ctl) {
+        return -1;
+    }
+    m->index_words[m->index_count++] = v;
+    if (m->index_count < index_words(ctl)) {
+        return 0;
+    }
+    m->pending_index_draw = 0;
+    Stream s = {
+        .indices = m->index_words,
+        .index_words = m->index_count,
+        .index32 = !!(ctl & RV_INDEX_32),
+    };
+    return draw(m, ctl, &s);
+}
+static int hyperz_clear(const uint32_t *d, unsigned n, unsigned ram_dwords)
+{
+    if (n != RV_CLEAR_PACKET_DWORDS || (d[1] & ~RV_CLEAR_COUNT_MASK) ||
+        d[0] > ram_dwords || d[1] > ram_dwords - d[0]) {
+        return -1;
+    }
+    return 0;
+}
+int rv_draw_packet(RVModel *m, unsigned op, const uint32_t *d, unsigned n)
+{
+    switch (op) {
+    case RV_3D_LOAD_VBPNTR:
+        return load_vb(m, d, n);
+    case RV_3D_DRAW_VBUF:
+    case RV_3D_DRAW_IMMD:
+        return n < RV_VTX_FMT_DWORDS + 1 ? -1 :
+               draw_vertices(m, d[RV_VTX_FMT_DWORDS],
+                             d + RV_VTX_FMT_DWORDS + 1,
+                             n - RV_VTX_FMT_DWORDS - 1, op == RV_3D_DRAW_IMMD);
+    case RV_3D_DRAW_VBUF_2:
+    case RV_3D_DRAW_IMMD_2:
+        return draw_vertices(m, d[0], d + 1, n - 1, op == RV_3D_DRAW_IMMD_2);
+    case RV_3D_DRAW_INDX:
+        return n < RV_VTX_FMT_DWORDS + 1 ? -1 :
+               draw_indices(m, d[RV_VTX_FMT_DWORDS], d + RV_VTX_FMT_DWORDS + 1,
+                            n - RV_VTX_FMT_DWORDS - 1);
+    case RV_3D_DRAW_INDX_2:
+        return draw_indices(m, d[0], d + 1, n - 1);
+    case RV_3D_CLEAR_HIZ:
+        return hyperz_clear(d, n, m->die->hiz_pipe_dwords * m->die->z_pipes);
+    case RV_3D_CLEAR_ZMASK:
+        return hyperz_clear(d, n, m->die->zmask_pipe_dwords * m->die->z_pipes);
+    case RV_3D_CLEAR_CMASK:
+        return hyperz_clear(d, n, m->die->cmask_dwords);
+    default:
+        return -1;
+    }
 }

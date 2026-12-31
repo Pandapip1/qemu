@@ -12,6 +12,12 @@
 #define RV_RB_BUFSZ_MAX (RV_MC_ADDRESS_BITS - 3u)
 #define RV_2D_SIZE_MASK 0x3fffu
 #define RV_2D_HI_SHIFT 16
+#define RV_BLT_RECT_DWORDS 3u
+#define RV_DWORD_BITS (RV_DWORD_BYTES * RV_BYTE_BITS)
+#define RV_BRUSH_8X8_PIXELS (8u * 8u)
+#define RV_BRUSH_32X1_PIXELS (32u * 1u)
+#define RV_BRUSH_FG_COLORS 1u
+#define RV_BRUSH_FG_BG_COLORS 2u
 
 static uint32_t swap_halves(uint32_t v)
 {
@@ -126,23 +132,185 @@ static bool indirect_bm(const RVModel *m)
     return mode == RV_CSQ_PRIPIO_INDBM || mode == RV_CSQ_PRIBM_INDBM;
 }
 
-static bool draw_opcode(unsigned op)
+static bool known_opcode(unsigned op)
 {
-    return op == RV_3D_LOAD_VBPNTR || op == RV_3D_DRAW_VBUF_2 ||
-           op == RV_3D_DRAW_INDX_2 || op == RV_INDX_BUFFER;
+    switch (op) {
+    case RV_PACKET3_NOP:
+    case RV_PACKET3_BITBLT_MULTI:
+    case RV_3D_DRAW_VBUF:
+    case RV_3D_DRAW_IMMD:
+    case RV_3D_DRAW_INDX:
+    case RV_3D_LOAD_VBPNTR:
+    case RV_3D_CLEAR_ZMASK:
+    case RV_INDX_BUFFER:
+    case RV_3D_DRAW_VBUF_2:
+    case RV_3D_DRAW_IMMD_2:
+    case RV_3D_DRAW_INDX_2:
+    case RV_3D_CLEAR_HIZ:
+    case RV_3D_CLEAR_CMASK:
+        return true;
+    default:
+        return false;
+    }
 }
 
 static void write_reg(RVModel *m, uint32_t r, uint32_t v, uint32_t mask,
                       bool from_cp);
+
+static bool brush_layout(uint32_t g, unsigned *colors, unsigned *data)
+{
+    unsigned bpp = rv_gui_bytes_per_pixel(g);
+
+    switch ((g >> RV_GMC_BRUSH_SHIFT) & RV_GMC_BRUSH_MASK) {
+    case RV_BRUSH_8X8_MONO_FG_BG:
+        *colors = RV_BRUSH_FG_BG_COLORS;
+        *data = RV_BRUSH_8X8_PIXELS / RV_DWORD_BITS;
+        return true;
+    case RV_BRUSH_8X8_MONO_FG_LA:
+        *colors = RV_BRUSH_FG_COLORS;
+        *data = RV_BRUSH_8X8_PIXELS / RV_DWORD_BITS;
+        return true;
+    case RV_BRUSH_32X1_MONO_FG_BG:
+        *colors = RV_BRUSH_FG_BG_COLORS;
+        *data = RV_BRUSH_32X1_PIXELS / RV_DWORD_BITS;
+        return true;
+    case RV_BRUSH_32X1_MONO_FG_LA:
+        *colors = RV_BRUSH_FG_COLORS;
+        *data = RV_BRUSH_32X1_PIXELS / RV_DWORD_BITS;
+        return true;
+    case RV_BRUSH_8X8_COLOR:
+        *colors = 0;
+        *data = RV_BRUSH_8X8_PIXELS * bpp / RV_DWORD_BYTES;
+        return bpp != 0;
+    case RV_BRUSH_SOLID_COLOR:
+    case RV_BRUSH_SOLID_COLOR_ALT:
+        *colors = RV_BRUSH_FG_COLORS;
+        *data = 0;
+        return true;
+    case RV_BRUSH_NONE:
+        *colors = 0;
+        *data = 0;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool bitblt_multi(RVModel *m, const uint32_t *d, unsigned n)
+{
+    static const struct {
+        uint32_t flag;
+        uint32_t reg;
+    } setup[] = {
+        { RV_GMC_SRC_PITCH_OFFSET_CNTL, RV_SRC_PITCH_OFFSET },
+        { RV_GMC_DST_PITCH_OFFSET_CNTL, RV_DST_PITCH_OFFSET },
+        { RV_GMC_SRC_CLIPPING, RV_SRC_SC_BOTTOM_RIGHT },
+        { RV_GMC_DST_CLIPPING, RV_SC_TOP_LEFT },
+        { RV_GMC_DST_CLIPPING, RV_SC_BOTTOM_RIGHT },
+    };
+    static const uint32_t colors_fg_bg[] = {
+        RV_DP_BRUSH_BKGD_CLR, RV_DP_BRUSH_FRGD_CLR,
+    };
+    uint32_t g = d[0];
+    unsigned k = 1, colors, data;
+
+    if (!brush_layout(g, &colors, &data)) {
+        return false;
+    }
+    write_reg(m, RV_DP_GUI_MASTER_CNTL, g, ~0u, true);
+    for (unsigned i = 0; i < RV_ARRAY_SIZE(setup); i++) {
+        if (!(g & setup[i].flag)) {
+            continue;
+        }
+        if (k >= n) {
+            return false;
+        }
+        write_reg(m, setup[i].reg, d[k++], ~0u, true);
+    }
+    if (colors + data + !!(g & RV_GMC_BRUSH_FLAG) > n - k) {
+        return false;
+    }
+    for (unsigned i = 0; i < colors; i++) {
+        write_reg(m, colors_fg_bg[RV_ARRAY_SIZE(colors_fg_bg) - colors + i],
+                  d[k++], ~0u, true);
+    }
+    for (unsigned i = 0; i < data; i++) {
+        write_reg(m, RV_BRUSH_DATA0 + RV_DWORD_BYTES * i, d[k++], ~0u, true);
+    }
+    if (g & RV_GMC_BRUSH_FLAG) {
+        write_reg(m, RV_BRUSH_Y_X, d[k++], ~0u, true);
+    }
+    if ((n - k) % RV_BLT_RECT_DWORDS) {
+        return false;
+    }
+    for (; k < n && !m->fault; k += RV_BLT_RECT_DWORDS) {
+        write_reg(m, RV_SRC_X_Y, d[k], ~0u, true);
+        write_reg(m, RV_DST_X_Y, d[k + 1], ~0u, true);
+        write_reg(m, RV_DST_WIDTH_HEIGHT, d[k + 2], ~0u, true);
+    }
+    return true;
+}
+
+static bool indx_buffer(RVModel *m, const uint32_t *d, unsigned n)
+{
+    uint32_t dest = (d[0] & RV_INDX_BUFFER_DEST_MASK) * RV_DWORD_BYTES;
+    unsigned skip = (d[0] >> RV_INDX_BUFFER_SKIP_SHIFT) &
+                    RV_INDX_BUFFER_SKIP_MASK;
+    uint32_t size = d[2] & RV_INDX_BUFFER_SIZE_MASK;
+    bool one = d[0] & RV_INDX_BUFFER_ONE_REG_WR;
+
+    if (n != RV_INDX_BUFFER_DWORDS ||
+        (d[0] & ~(RV_INDX_BUFFER_ONE_REG_WR | RV_INDX_BUFFER_DEST_MASK |
+                  (RV_INDX_BUFFER_SKIP_MASK << RV_INDX_BUFFER_SKIP_SHIFT))) ||
+        (d[1] & (RV_DWORD_BYTES - 1)) || (d[2] & ~RV_INDX_BUFFER_SIZE_MASK)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < size && !m->fault; i++) {
+        uint32_t v;
+
+        if (!mc_read32(m, d[1] + (uint64_t)RV_DWORD_BYTES * i, &v)) {
+            return false;
+        }
+        if (i < skip) {
+            continue;
+        }
+        write_reg(m, dest, v, ~0u, true);
+        if (!one) {
+            dest += RV_DWORD_BYTES;
+        }
+    }
+    return true;
+}
+
+static void packet3(RVModel *m, unsigned op, const uint32_t *d, unsigned n)
+{
+    switch (op) {
+    case RV_PACKET3_NOP:
+        return;
+    case RV_PACKET3_BITBLT_MULTI:
+        if (!bitblt_multi(m, d, n)) {
+            m->fault = true;
+        }
+        return;
+    case RV_INDX_BUFFER:
+        if (!indx_buffer(m, d, n)) {
+            m->fault = true;
+        }
+        return;
+    default:
+        if (rv_draw_packet(m, op, d, n)) {
+            m->fault = true;
+        }
+        return;
+    }
+}
 
 static void cp_payload(RVModel *m, RVStream *s, uint32_t v)
 {
     if (s->pkt3_count) {
         s->pkt3[s->pkt3_index++] = v;
         if (--s->left == 0) {
-            if (rv_draw_packet(m, s->pkt3_op, s->pkt3, s->pkt3_count)) {
-                m->fault = true;
-            }
+            packet3(m, s->pkt3_op, s->pkt3, s->pkt3_count);
             s->pkt3_count = 0;
         }
         return;
@@ -166,8 +334,8 @@ static void cp_word(RVModel *m, RVStream *s, uint32_t v)
         cp_payload(m, s, v);
         return;
     }
-    if (m->pending_index_draw &&
-        (type != RV_CP_PACKET3 || op != RV_INDX_BUFFER)) {
+    if (m->pending_index_draw && type == RV_CP_PACKET3 &&
+        op != RV_INDX_BUFFER) {
         m->fault = true;
         return;
     }
@@ -176,7 +344,7 @@ static void cp_word(RVModel *m, RVStream *s, uint32_t v)
         return;
     case RV_CP_PACKET3:
         if (count > RV_PACKET3_MAX_DWORDS ||
-            (v & RV_CP_PACKET3_RESERVED_MASK) || !draw_opcode(op)) {
+            (v & RV_CP_PACKET3_RESERVED_MASK) || !known_opcode(op)) {
             m->fault = true;
             return;
         }
@@ -508,6 +676,7 @@ static void soft_reset(RVModel *m, uint32_t v)
         memset(&m->ring, 0, sizeof(m->ring));
         memset(&m->ib, 0, sizeof(m->ib));
         m->pending_index_draw = 0;
+        m->index_count = 0;
         R(m, RV_CP_RB_RPTR) = 0;
         R(m, RV_CP_RB_WPTR) = 0;
     }
@@ -547,6 +716,10 @@ static void write_reg(RVModel *m, uint32_t r, uint32_t v, uint32_t mask,
     if (read_only(m, r) || indirect_write(m, r, v, mask, from_cp)) {
         return;
     }
+    if (from_cp && m->pending_index_draw && r != RV_VAP_PORT_IDX0) {
+        m->fault = true;
+        return;
+    }
     merge(&R(m, r), v, mask);
     nv = R(m, r);
     if (r >= RV_GUI_SCRATCH_REG0 &&
@@ -570,6 +743,11 @@ static void write_reg(RVModel *m, uint32_t r, uint32_t v, uint32_t mask,
         }
         if (!rv_gui_blit(m, nv & RV_2D_SIZE_MASK,
                          (nv >> RV_2D_HI_SHIFT) & RV_2D_SIZE_MASK)) {
+            m->fault = true;
+        }
+        break;
+    case RV_VAP_PORT_IDX0:
+        if (rv_draw_index_port(m, nv)) {
             m->fault = true;
         }
         break;

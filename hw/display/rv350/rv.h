@@ -183,7 +183,9 @@ enum {
 #define RV_CP_PACKET3_OPCODE_SHIFT 8
 #define RV_CP_PACKET3_OPCODE_MASK 0xffu
 #define RV_CP_PACKET3_RESERVED_MASK 0xffu
-#define RV_PACKET3_MAX_DWORDS 64u
+#define RV_PACKET3_MAX_DWORDS (RV_CP_PACKET_COUNT_MASK + 1u)
+#define RV_PACKET3_NOP 0x10u
+#define RV_PACKET3_BITBLT_MULTI 0x9bu
 #define RV_VF_NUM_VERTICES_MAX 0xffffu
 enum {
     RV_CP_PACKET0 = 0,
@@ -210,6 +212,7 @@ enum {
 #define RV_MMIO_BYTES 65536u
 #define RV_DWORD_BYTES 4u
 #define RV_BYTE_BITS 8u
+#define RV_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define RV_MC_ADDRESS_BITS 32u
 #define RV_PCI_VENDOR 0x1002u
 #define RV350_ID 0x4150u
@@ -254,6 +257,7 @@ typedef struct {
     unsigned vb_count;
     uint32_t pending_index_draw;
     uint32_t index_words[RV_VF_NUM_VERTICES_MAX];
+    uint32_t index_count;
     bool fault;
     bool vram_dirty;
     bool in_ib;

@@ -28,6 +28,9 @@ typedef struct {
     uint8_t vert_fpus;
     uint8_t crtcs;
     uint8_t fb_granularity_shift;
+    uint16_t hiz_pipe_dwords;
+    uint16_t zmask_pipe_dwords;
+    uint16_t cmask_dwords;
 } RVDie;
 
 typedef struct {

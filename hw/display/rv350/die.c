@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "die.h"
 
+#define RV_RV530_HIZ_DWORDS 15360
+#define RV_PIPE_ZMASK_DWORDS 4096
+#define RV_RV3XX_ZMASK_DWORDS 5120
+#define RV_SINGLE_PIPE_CMASK_DWORDS 5120
+
 const RVDie rv_dies[RV_FAMILY_COUNT] = {
     [RV_FAMILY_RV350] = {
         .name = "RV350",
@@ -12,6 +17,7 @@ const RVDie rv_dies[RV_FAMILY_COUNT] = {
         .vert_fpus = 2,
         .crtcs = 2,
         .fb_granularity_shift = 16,
+        .zmask_pipe_dwords = RV_RV3XX_ZMASK_DWORDS,
     },
     [RV_FAMILY_RV530] = {
         .name = "RV530",
@@ -23,6 +29,9 @@ const RVDie rv_dies[RV_FAMILY_COUNT] = {
         .vert_fpus = 5,
         .crtcs = 2,
         .fb_granularity_shift = 24,
+        .hiz_pipe_dwords = RV_RV530_HIZ_DWORDS,
+        .zmask_pipe_dwords = RV_PIPE_ZMASK_DWORDS,
+        .cmask_dwords = RV_SINGLE_PIPE_CMASK_DWORDS,
     },
 };
 
