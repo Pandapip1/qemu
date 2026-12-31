@@ -87,6 +87,9 @@ enum {
 #define RV_INDX_BUFFER 0x33u
 #define RV_INDEX_PORT ((1u<<31)|(0x2040u>>2))
 #define RV_INDEX_32 (1u<<11)
+#define RV_INDEX16_BITS 16u
+#define RV_INDEX16_MASK 0xffffu
+#define RV_INDICES16_PER_DWORD 2u
 #define RV_PACKET3(op,n) (0xc0000000u|(((uint32_t)(n)-1)<<16)|((op)<<8))
 #define RV_PRIM_POINTS 1u
 #define RV_PRIM_LINES 2u

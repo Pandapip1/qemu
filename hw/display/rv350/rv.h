@@ -31,8 +31,11 @@ enum {
     RV_APER_SIZE = 0x0108,
     RV_MEM_CNTL = 0x0140,
     RV_MC_FB_LOCATION = 0x0148,
+    RV_MC_AGP_LOCATION = 0x014c,
     RV_MC_STATUS = 0x0150,
+    RV_AGP_BASE_2 = 0x015c,
     RV_MSI_REARM_EN = 0x0160,
+    RV_AGP_BASE = 0x0170,
     RV_AIC_CNTL = 0x01d0,
     RV_AIC_PT_BASE = 0x01d8,
     RV_AIC_LO_ADDR = 0x01dc,
@@ -62,13 +65,25 @@ enum {
     RV_DST_Y_X = 0x1438,
     RV_DST_HEIGHT_WIDTH = 0x143c,
     RV_DP_GUI_MASTER_CNTL = 0x146c,
+    RV_BRUSH_Y_X = 0x1474,
+    RV_DP_BRUSH_BKGD_CLR = 0x1478,
     RV_DP_BRUSH_FRGD_CLR = 0x147c,
+    RV_BRUSH_DATA0 = 0x1480,
+    RV_SRC_X_Y = 0x1590,
+    RV_DST_X_Y = 0x1594,
+    RV_DST_WIDTH_HEIGHT = 0x1598,
     RV_CLR_CMP_CNTL = 0x15c0,
     RV_CLR_CMP_CLR_SRC = 0x15c4,
+    RV_CLR_CMP_CLR_DST = 0x15c8,
     RV_CLR_CMP_MASK = 0x15cc,
     RV_GUI_SCRATCH_REG0 = 0x15e0,
     RV_DP_CNTL = 0x16c0,
     RV_DP_WRITE_MASK = 0x16cc,
+    RV_DEFAULT_SC_BOTTOM_RIGHT = 0x16e8,
+    RV_SC_TOP_LEFT = 0x16ec,
+    RV_SC_BOTTOM_RIGHT = 0x16f0,
+    RV_SRC_SC_BOTTOM_RIGHT = 0x16f4,
+    RV_DSTCACHE_CTLSTAT = 0x1714,
     RV_WAIT_UNTIL = 0x1720,
     RV_PVS_INDEX = 0x2200,
     RV_PVS_DATA = 0x2208,
@@ -82,6 +97,8 @@ enum {
 
 enum {
     RV_PCIE_TX_GART_CNTL = 0x10,
+    RV_PCIE_TX_GART_DISCARD_RD_ADDR_LO = 0x11,
+    RV_PCIE_TX_GART_DISCARD_RD_ADDR_HI = 0x12,
     RV_PCIE_TX_GART_BASE = 0x13,
     RV_PCIE_TX_GART_START_LO = 0x14,
     RV_PCIE_TX_GART_START_HI = 0x15,
@@ -94,6 +111,9 @@ enum {
 enum {
     RV_R520_MC_STATUS = 0x00,
     RV_R520_MC_FB_LOCATION = 0x04,
+    RV_R520_MC_AGP_LOCATION = 0x05,
+    RV_R520_AGP_BASE = 0x06,
+    RV_R520_AGP_BASE_2 = 0x07,
     RV_R520_MC_CNTL0 = 0x08,
     RV_MC_IND_REGS = 65536,
 };
@@ -122,7 +142,18 @@ enum {
 #define RV_PCIGART_TRANSLATE_EN (1u << 0)
 #define RV_PCIGART_ENTRY_BYTES 4u
 #define RV_PCIE_TX_GART_EN (1u << 0)
+#define RV_PCIE_TX_GART_UNMAPPED_SHIFT 1
+#define RV_PCIE_TX_GART_UNMAPPED_MASK 3u
 #define RV_PCIE_TX_GART_CHK_RW_VALID_EN (1u << 5)
+#define RV_PCIE_TX_GART_RDREQPATH_MC (1u << 6)
+#define RV_PCIE_TX_GART_HI_MASK 0xffu
+enum {
+    RV_GART_UNMAPPED_PASS_THRU = 0,
+    RV_GART_UNMAPPED_CLAMP_LO = 1,
+    RV_GART_UNMAPPED_DISCARD = 3,
+};
+#define RV_R300_AGP_BASE_2_MASK 0xffu
+#define RV_R520_AGP_BASE_2_MASK 0xfu
 #define RV_PTE_WRITEABLE (1u << 2)
 #define RV_PTE_READABLE (1u << 3)
 #define RV_PTE_ADDR_SHIFT 8
@@ -153,6 +184,7 @@ enum {
 #define RV_CP_PACKET3_OPCODE_MASK 0xffu
 #define RV_CP_PACKET3_RESERVED_MASK 0xffu
 #define RV_PACKET3_MAX_DWORDS 64u
+#define RV_VF_NUM_VERTICES_MAX 0xffffu
 enum {
     RV_CP_PACKET0 = 0,
     RV_CP_PACKET1 = 1,
@@ -177,22 +209,10 @@ enum {
 #define RV_ZPASS_PIPE0 1u
 #define RV_MMIO_BYTES 65536u
 #define RV_DWORD_BYTES 4u
+#define RV_BYTE_BITS 8u
+#define RV_MC_ADDRESS_BITS 32u
 #define RV_PCI_VENDOR 0x1002u
 #define RV350_ID 0x4150u
-#define RV_PACKET0(reg,n) ((((uint32_t)(n)-1)<<16)|((reg)>>2))
-#define RV_PACKET0_ONE(reg,n) (RV_PACKET0(reg,n)|(1u<<15))
-#define RV_PACKET2 0x80000000u
-#define RV_ROP_S 0xccu
-#define RV_ROP_P 0xf0u
-#define RV_ROP_S_AND_D 0x88u
-#define RV_ROP_S_OR_D 0xeeu
-#define RV_ROP_S_XOR_D 0x66u
-#define RV_ROP_NOT_D 0x55u
-#define RV_ROP_ZERO 0x00u
-#define RV_ROP_ONE 0xffu
-#define RV_ROP_NOT_S 0x33u
-#define RV_CMP_SKIP_EQ (4u|(1u<<24))
-#define RV_CMP_SKIP_NEQ (5u|(1u<<24))
 
 typedef struct {
     void *opaque;
@@ -233,6 +253,7 @@ typedef struct {
     } vb[16];
     unsigned vb_count;
     uint32_t pending_index_draw;
+    uint32_t index_words[RV_VF_NUM_VERTICES_MAX];
     bool fault;
     bool vram_dirty;
     bool in_ib;
@@ -246,6 +267,28 @@ typedef struct {
 static inline bool rv_r500(const RVModel *m)
 {
     return m->die->gen == RV_GEN_R500;
+}
+
+static inline bool rv_pcie_board(const RVModel *m)
+{
+    return m->board->bus == RV_BUS_PCIE;
+}
+
+static inline uint32_t rv_ld(const uint8_t *p, unsigned n)
+{
+    uint32_t v = 0;
+
+    for (unsigned i = 0; i < n; i++) {
+        v |= (uint32_t)p[i] << (RV_BYTE_BITS * i);
+    }
+    return v;
+}
+
+static inline void rv_st(uint8_t *p, unsigned n, uint32_t v)
+{
+    for (unsigned i = 0; i < n; i++) {
+        p[i] = (uint8_t)(v >> (RV_BYTE_BITS * i));
+    }
 }
 
 void rv_init(RVModel *m, const RVDie *die, const RVBoard *board,

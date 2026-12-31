@@ -2,79 +2,20 @@
 #include "rv.h"
 #include "regs3d.h"
 #include "draw.h"
+#include "mc.h"
+#include "gui.h"
 #include <string.h>
 
 #define R(m, r) ((m)->regs[(r) / RV_DWORD_BYTES])
 #define RV_R300_MEM_CHANNEL_BITS 64u
 #define RV_R520_MEM_CHANNEL_BITS 32u
-#define RV_MC_ADDRESS_BITS 32u
 #define RV_RB_BUFSZ_MAX (RV_MC_ADDRESS_BITS - 3u)
-#define RV_BYTE_BITS 8u
+#define RV_2D_SIZE_MASK 0x3fffu
+#define RV_2D_HI_SHIFT 16
 
-#define RV_2D_COORD_MASK 0x3fffu
-#define RV_2D_Y_SHIFT 16
-#define RV_PITCH_OFFSET_OFFSET_MASK 0x3fffffu
-#define RV_PITCH_OFFSET_OFFSET_SHIFT 10
-#define RV_PITCH_OFFSET_PITCH_SHIFT 22
-#define RV_PITCH_OFFSET_PITCH_MASK 0xffu
-#define RV_PITCH_OFFSET_PITCH_UNIT_SHIFT 6
-#define RV_PITCH_OFFSET_TILE_SHIFT 30
-#define RV_GMC_PITCH_OFFSET_CNTL 3u
-#define RV_GMC_CLIPPING 0xcu
-#define RV_GMC_DST_DATATYPE_SHIFT 8
-#define RV_GMC_DST_DATATYPE_MASK 0xfu
-#define RV_GMC_DST_8BPP 2u
-#define RV_GMC_DST_32BPP 6u
-#define RV_GMC_ROP3_SHIFT 16
-#define RV_GMC_ROP3_MASK 0xffu
-#define RV_GMC_3D_FCN_EN (1u << 27)
-#define RV_GMC_CLR_CMP_CNTL_DIS (1u << 28)
-#define RV_GMC_WR_MSK_DIS (1u << 30)
-#define RV_DST_X_LEFT_TO_RIGHT_TOP_TO_BOTTOM 3u
-#define RV_ROP3_TERMS 8u
-#define RV_ROP3_P (1u << 2)
-#define RV_ROP3_S (1u << 1)
-#define RV_ROP3_D (1u << 0)
-
-static uint32_t ld(const uint8_t *p, unsigned n)
+static uint32_t swap_halves(uint32_t v)
 {
-    uint32_t v = 0;
-
-    for (unsigned i = 0; i < n; i++) {
-        v |= (uint32_t)p[i] << (RV_BYTE_BITS * i);
-    }
-    return v;
-}
-
-static void st(uint8_t *p, unsigned n, uint32_t v)
-{
-    for (unsigned i = 0; i < n; i++) {
-        p[i] = (uint8_t)(v >> (RV_BYTE_BITS * i));
-    }
-}
-
-static uint32_t rop(uint32_t s, uint32_t d, uint32_t p, uint32_t r)
-{
-    uint32_t v = 0;
-
-    for (unsigned i = 0; i < RV_ROP3_TERMS; i++) {
-        if (r & (1u << i)) {
-            v |= (i & RV_ROP3_P ? p : ~p) & (i & RV_ROP3_S ? s : ~s) &
-                 (i & RV_ROP3_D ? d : ~d);
-        }
-    }
-    return v;
-}
-
-static bool rop_uses_source(uint32_t r)
-{
-    for (unsigned i = 0; i < RV_ROP3_TERMS; i++) {
-        if (!(i & RV_ROP3_S) &&
-            !!(r & (1u << i)) != !!(r & (1u << (i | RV_ROP3_S)))) {
-            return true;
-        }
-    }
-    return false;
+    return v << RV_2D_HI_SHIFT | v >> RV_2D_HI_SHIFT;
 }
 
 static uint32_t lane_mask(unsigned size)
@@ -112,7 +53,7 @@ void rv_init(RVModel *m, const RVDie *die, const RVBoard *board,
             RV_MEM_NUM_CHANNELS_MASK;
     }
     R(m, RV_DP_WRITE_MASK) = ~0u;
-    R(m, RV_DP_CNTL) = RV_DST_X_LEFT_TO_RIGHT_TOP_TO_BOTTOM;
+    R(m, RV_DP_CNTL) = RV_DST_X_LEFT_TO_RIGHT | RV_DST_Y_TOP_TO_BOTTOM;
 }
 
 bool rv_irq_level(const RVModel *m)
@@ -123,11 +64,6 @@ bool rv_irq_level(const RVModel *m)
 static void irq_update(RVModel *m)
 {
     m->host.irq(m->host.opaque, rv_irq_level(m));
-}
-
-static bool pcie_board(const RVModel *m)
-{
-    return m->board->bus == RV_BUS_PCIE;
 }
 
 static uint32_t pcie_index_mask(const RVModel *m)
@@ -144,153 +80,14 @@ static uint32_t fb_hardwired(const RVModel *m, uint32_t v)
     return (v & ~fixed) | (fixed << RV_MC_LOCATION_SHIFT);
 }
 
-static uint32_t fb_location(const RVModel *m)
-{
-    return m->die->mc == RV_MC_R520 ? m->mc_ind[RV_R520_MC_FB_LOCATION] :
-           R(m, RV_MC_FB_LOCATION);
-}
-
-static uint64_t fb_start(const RVModel *m)
-{
-    return (uint64_t)(fb_location(m) & RV_MC_LOCATION_MASK) <<
-           RV_MC_LOCATION_SHIFT;
-}
-
-static uint64_t fb_end(const RVModel *m)
-{
-    return ((uint64_t)(fb_location(m) >> RV_MC_LOCATION_SHIFT) <<
-            RV_MC_LOCATION_SHIFT) | RV_MC_LOCATION_MASK;
-}
-
-static bool sys_access(RVModel *m, uint64_t bus, void *buf, size_t len,
-                       bool write)
-{
-    if (!pcie_board(m) && (R(m, RV_BUS_CNTL) & RV_BUS_MASTER_DIS)) {
-        return false;
-    }
-    if (write) {
-        return m->host.dma_write(m->host.opaque, bus, buf, len);
-    }
-    return m->host.dma_read(m->host.opaque, bus, buf, len);
-}
-
-static bool vram_access(RVModel *m, uint64_t mc, uint8_t *buf, size_t len,
-                        bool write)
-{
-    uint64_t off = mc - fb_start(m);
-
-    if (mc < fb_start(m) || mc > fb_end(m) || off >= m->vram_size ||
-        len > m->vram_size - off) {
-        return false;
-    }
-    if (write) {
-        memcpy(m->vram + off, buf, len);
-        m->vram_dirty = true;
-    } else {
-        memcpy(buf, m->vram + off, len);
-    }
-    return true;
-}
-
-static uint64_t page_offset(uint64_t mc)
-{
-    return mc & (RV_GPU_PAGE_SIZE - 1);
-}
-
-static bool pci_gart_translate(RVModel *m, uint64_t mc, uint64_t *bus)
-{
-    uint64_t lo = R(m, RV_AIC_LO_ADDR);
-    uint64_t hi = R(m, RV_AIC_HI_ADDR);
-    uint64_t entry;
-    uint8_t e[RV_PCIGART_ENTRY_BYTES];
-
-    if (!(R(m, RV_AIC_CNTL) & RV_PCIGART_TRANSLATE_EN) || mc < lo ||
-        mc > hi) {
-        return false;
-    }
-    entry = R(m, RV_AIC_PT_BASE) +
-            ((mc - lo) >> RV_GPU_PAGE_SHIFT) * RV_PCIGART_ENTRY_BYTES;
-    if (!sys_access(m, entry, e, sizeof(e), false)) {
-        return false;
-    }
-    *bus = (ld(e, sizeof(e)) & ~(uint64_t)(RV_GPU_PAGE_SIZE - 1)) |
-           page_offset(mc);
-    return true;
-}
-
-static bool pcie_gart_translate(RVModel *m, uint64_t mc, bool write,
-                                uint64_t *bus)
-{
-    uint32_t cntl = m->pcie[RV_PCIE_TX_GART_CNTL];
-    uint64_t start = ((uint64_t)m->pcie[RV_PCIE_TX_GART_START_HI] << 32) |
-                     m->pcie[RV_PCIE_TX_GART_START_LO];
-    uint64_t end = ((uint64_t)m->pcie[RV_PCIE_TX_GART_END_HI] << 32) |
-                   m->pcie[RV_PCIE_TX_GART_END_LO] | (RV_GPU_PAGE_SIZE - 1);
-    uint64_t entry;
-    uint8_t b[RV_PCIGART_ENTRY_BYTES];
-    uint32_t e;
-
-    if (!(cntl & RV_PCIE_TX_GART_EN) || mc < start || mc > end) {
-        return false;
-    }
-    entry = m->pcie[RV_PCIE_TX_GART_BASE] +
-            ((mc - start) >> RV_GPU_PAGE_SHIFT) * RV_PCIGART_ENTRY_BYTES;
-    if (!vram_access(m, entry, b, sizeof(b), false)) {
-        return false;
-    }
-    e = ld(b, sizeof(b));
-    if ((cntl & RV_PCIE_TX_GART_CHK_RW_VALID_EN) &&
-        !(e & (write ? RV_PTE_WRITEABLE : RV_PTE_READABLE))) {
-        return false;
-    }
-    *bus = ((uint64_t)(e >> RV_PTE_ADDR_HI_SHIFT) << 32) |
-           ((uint64_t)(e & RV_PTE_ADDR_LO_MASK) << RV_PTE_ADDR_SHIFT) |
-           page_offset(mc);
-    return true;
-}
-
-static bool gart_translate(RVModel *m, uint64_t mc, bool write,
-                           uint64_t *bus)
-{
-    if (pcie_board(m)) {
-        return pcie_gart_translate(m, mc, write, bus);
-    }
-    return pci_gart_translate(m, mc, bus);
-}
-
-static bool mc_access(RVModel *m, uint64_t mc, uint8_t *buf, size_t len,
-                      bool write)
-{
-    while (len) {
-        size_t n = RV_GPU_PAGE_SIZE - page_offset(mc);
-        uint64_t bus;
-
-        if (n > len) {
-            n = len;
-        }
-        if (mc >= fb_start(m) && mc <= fb_end(m)) {
-            if (!vram_access(m, mc, buf, n, write)) {
-                return false;
-            }
-        } else if (!gart_translate(m, mc, write, &bus) ||
-                   !sys_access(m, bus, buf, n, write)) {
-            return false;
-        }
-        mc += n;
-        buf += n;
-        len -= n;
-    }
-    return true;
-}
-
 static bool mc_read32(RVModel *m, uint64_t mc, uint32_t *v)
 {
     uint8_t b[RV_DWORD_BYTES];
 
-    if (!mc_access(m, mc, b, sizeof(b), false)) {
+    if (!rv_mc_read(m, mc, b, sizeof(b))) {
         return false;
     }
-    *v = ld(b, sizeof(b));
+    *v = rv_ld(b, sizeof(b));
     return true;
 }
 
@@ -298,103 +95,8 @@ static bool mc_write32(RVModel *m, uint64_t mc, uint32_t v)
 {
     uint8_t b[RV_DWORD_BYTES];
 
-    st(b, sizeof(b), v);
-    return mc_access(m, mc, b, sizeof(b), true);
-}
-
-static bool address(RVModel *m, uint32_t po, uint32_t xy, unsigned bpp,
-                    unsigned x, unsigned y, uint64_t *addr)
-{
-    uint32_t base = (po & RV_PITCH_OFFSET_OFFSET_MASK) <<
-                    RV_PITCH_OFFSET_OFFSET_SHIFT;
-    unsigned pitch = ((po >> RV_PITCH_OFFSET_PITCH_SHIFT) &
-                      RV_PITCH_OFFSET_PITCH_MASK) <<
-                     RV_PITCH_OFFSET_PITCH_UNIT_SHIFT;
-    uint64_t fb = fb_start(m);
-    uint64_t xx = (xy & RV_2D_COORD_MASK) + x;
-    uint64_t yy = ((xy >> RV_2D_Y_SHIFT) & RV_2D_COORD_MASK) + y;
-
-    if ((po >> RV_PITCH_OFFSET_TILE_SHIFT) || !pitch || base < fb) {
-        return false;
-    }
-    if ((xx + 1) * bpp > pitch) {
-        return false;
-    }
-    *addr = (uint64_t)(base - fb) + yy * pitch + xx * bpp;
-    return *addr <= m->vram_size && bpp <= m->vram_size - *addr;
-}
-
-static unsigned blit_bpp(uint32_t g)
-{
-    switch ((g >> RV_GMC_DST_DATATYPE_SHIFT) & RV_GMC_DST_DATATYPE_MASK) {
-    case RV_GMC_DST_32BPP:
-        return 4;
-    case RV_GMC_DST_8BPP:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-static void blit(RVModel *m, uint32_t hw)
-{
-    uint32_t g = R(m, RV_DP_GUI_MASTER_CNTL);
-    uint32_t code = (g >> RV_GMC_ROP3_SHIFT) & RV_GMC_ROP3_MASK;
-    unsigned bpp = blit_bpp(g);
-    unsigned w = hw & RV_2D_COORD_MASK;
-    unsigned h = (hw >> RV_2D_Y_SHIFT) & RV_2D_COORD_MASK;
-    uint32_t dp = R(m, RV_DST_PITCH_OFFSET), sp = R(m, RV_SRC_PITCH_OFFSET);
-    uint32_t dx = R(m, RV_DST_Y_X), sx = R(m, RV_SRC_Y_X);
-    uint32_t cm = R(m, RV_CLR_CMP_CNTL);
-    uint32_t p = R(m, RV_DP_BRUSH_FRGD_CLR), mask = R(m, RV_DP_WRITE_MASK);
-    bool cmp = !(g & RV_GMC_CLR_CMP_CNTL_DIS);
-    bool src = cmp || rop_uses_source(code);
-    uint64_t a, b;
-
-    if (!w || !h) {
-        return;
-    }
-    if (!bpp || (g & RV_GMC_PITCH_OFFSET_CNTL) != RV_GMC_PITCH_OFFSET_CNTL ||
-        (g & RV_GMC_CLIPPING) ||
-        (R(m, RV_DP_CNTL) & RV_DST_X_LEFT_TO_RIGHT_TOP_TO_BOTTOM) !=
-        RV_DST_X_LEFT_TO_RIGHT_TOP_TO_BOTTOM ||
-        (g & RV_GMC_3D_FCN_EN) || (uint64_t)w * h > m->vram_size / bpp) {
-        m->fault = true;
-        return;
-    }
-    if (cmp && (bpp != 4 || (cm != RV_CMP_SKIP_EQ && cm != RV_CMP_SKIP_NEQ))) {
-        m->fault = true;
-        return;
-    }
-    if (!address(m, dp, dx, bpp, w - 1, h - 1, &a) ||
-        (src && !address(m, sp, sx, bpp, w - 1, h - 1, &b))) {
-        m->fault = true;
-        return;
-    }
-    if (g & RV_GMC_WR_MSK_DIS) {
-        mask = ~0u;
-    }
-    m->vram_dirty = true;
-    for (unsigned y = 0; y < h; y++) {
-        for (unsigned x = 0; x < w; x++) {
-            uint32_t s = 0, d;
-
-            address(m, dp, dx, bpp, x, y, &a);
-            d = ld(m->vram + a, bpp);
-            if (src) {
-                address(m, sp, sx, bpp, x, y, &b);
-                s = ld(m->vram + b, bpp);
-            }
-            if (cmp) {
-                bool eq = ((s ^ R(m, RV_CLR_CMP_CLR_SRC)) &
-                           R(m, RV_CLR_CMP_MASK)) == 0;
-                if (eq == (cm == RV_CMP_SKIP_EQ)) {
-                    continue;
-                }
-            }
-            st(m->vram + a, bpp, (rop(s, d, p, code) & mask) | (d & ~mask));
-        }
-    }
+    rv_st(b, sizeof(b), v);
+    return rv_mc_write(m, mc, b, sizeof(b));
 }
 
 static unsigned csq_mode(const RVModel *m)
@@ -438,7 +140,6 @@ static void cp_payload(RVModel *m, RVStream *s, uint32_t v)
     if (s->pkt3_count) {
         s->pkt3[s->pkt3_index++] = v;
         if (--s->left == 0) {
-            m->vram_dirty = true;
             if (rv_draw_packet(m, s->pkt3_op, s->pkt3, s->pkt3_count)) {
                 m->fault = true;
             }
@@ -604,7 +305,7 @@ static uint32_t read_reg(RVModel *m, uint32_t r)
     uint32_t reg, a;
     uint64_t vram;
 
-    if (pcie_board(m) && r == RV_PCIE_DATA) {
+    if (rv_pcie_board(m) && r == RV_PCIE_DATA) {
         return m->pcie[R(m, RV_PCIE_INDEX) & pcie_index_mask(m)];
     }
     if (m->die->mc == RV_MC_R520 && r == RV_MC_IND_DATA) {
@@ -629,7 +330,7 @@ static uint32_t read_reg(RVModel *m, uint32_t r)
             return 0;
         }
         if (vram != UINT64_MAX) {
-            return ld(m->vram + vram, RV_DWORD_BYTES);
+            return rv_ld(m->vram + vram, RV_DWORD_BYTES);
         }
         return read_reg(m, reg);
     case RV_CLOCK_CNTL_DATA:
@@ -681,7 +382,7 @@ static bool indirect_write(RVModel *m, uint32_t r, uint32_t v, uint32_t mask,
     uint32_t reg, index;
     uint64_t vram;
 
-    if (pcie_board(m) && r == RV_PCIE_DATA) {
+    if (rv_pcie_board(m) && r == RV_PCIE_DATA) {
         merge(&m->pcie[R(m, RV_PCIE_INDEX) & pcie_index_mask(m)], v, mask);
         return true;
     }
@@ -697,7 +398,7 @@ static bool indirect_write(RVModel *m, uint32_t r, uint32_t v, uint32_t mask,
         }
         return true;
     }
-    if (pcie_board(m) && r == RV_MSI_REARM_EN) {
+    if (rv_pcie_board(m) && r == RV_MSI_REARM_EN) {
         if (v & mask & RV_MSI_REARM) {
             m->host.msi_rearm(m->host.opaque);
         }
@@ -708,10 +409,10 @@ static bool indirect_write(RVModel *m, uint32_t r, uint32_t v, uint32_t mask,
         if (from_cp || !mm_target(m, &reg, &vram)) {
             m->fault = true;
         } else if (vram != UINT64_MAX) {
-            uint32_t old = ld(m->vram + vram, RV_DWORD_BYTES);
+            uint32_t old = rv_ld(m->vram + vram, RV_DWORD_BYTES);
 
             merge(&old, v, mask);
-            st(m->vram + vram, RV_DWORD_BYTES, old);
+            rv_st(m->vram + vram, RV_DWORD_BYTES, old);
             m->vram_dirty = true;
         } else {
             write_reg(m, reg, v, mask, false);
@@ -854,8 +555,23 @@ static void write_reg(RVModel *m, uint32_t r, uint32_t v, uint32_t mask,
         return;
     }
     switch (r) {
+    case RV_DP_GUI_MASTER_CNTL:
+        rv_gui_master_cntl(m);
+        break;
+    case RV_SRC_X_Y:
+    case RV_DST_X_Y:
+        R(m, r == RV_SRC_X_Y ? RV_SRC_Y_X : RV_DST_Y_X) =
+            swap_halves(nv);
+        break;
     case RV_DST_HEIGHT_WIDTH:
-        blit(m, nv);
+    case RV_DST_WIDTH_HEIGHT:
+        if (r == RV_DST_WIDTH_HEIGHT) {
+            nv = swap_halves(nv);
+        }
+        if (!rv_gui_blit(m, nv & RV_2D_SIZE_MASK,
+                         (nv >> RV_2D_HI_SHIFT) & RV_2D_SIZE_MASK)) {
+            m->fault = true;
+        }
         break;
     case RV_CP_RB_WPTR:
     case RV_CP_CSQ_CNTL:
@@ -902,6 +618,7 @@ static void write_reg(RVModel *m, uint32_t r, uint32_t v, uint32_t mask,
     case RV_RB3D_CACHE:
     case RV_ZB_ZCACHE:
     case RV_RB2D_DSTCACHE_CTLSTAT:
+    case RV_DSTCACHE_CTLSTAT:
         R(m, r) = 0;
         break;
     default:

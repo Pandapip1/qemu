@@ -7,10 +7,12 @@
 #include "draw.h"
 #include "regs3d.h"
 #include "pvs.h"
+#include "mc.h"
 #include <math.h>
 #include <string.h>
 #include <float.h>
 #define R(m, r) ((m)->regs[(r) / 4])
+#define RV_TEXEL_MAX_BYTES (RV_VEC4_DWORDS * RV_DWORD_BYTES)
 typedef struct {
     float x, y, z, w;
     RVVec varying[RV_RS_MAX_VARYINGS];
@@ -24,10 +26,15 @@ typedef struct {
     uint64_t zbase;
     unsigned zpitch, samples, resolve_pitch, ncolors;
     ColorTarget color[RV_MAX_RTS];
-    bool z16, resolve;
+    bool z16, resolve, fault;
     uint64_t resolve_base;
     RVModel *m;
 } Target;
+typedef struct {
+    const uint32_t *indices;
+    unsigned index_words;
+    bool index32;
+} Stream;
 typedef struct {
     RVVec color[RV_MAX_RTS];
     unsigned wrote[RV_MAX_RTS];
@@ -43,15 +50,6 @@ static float fp32(uint32_t u)
     float f;
     memcpy(&f, &u, 4);
     return f;
-}
-static bool gpu_addr(const RVModel *m, uint64_t va, uint64_t len, uint64_t *out)
-{
-    uint64_t fb = (R(m, RV_MC_FB_LOCATION) & 65535u) * 65536ULL;
-    if (va < fb || va - fb > m->vram_size || len > m->vram_size - (va - fb)) {
-        return false;
-    }
-    *out = va - fb;
-    return true;
 }
 static int load_vb(RVModel *m, const uint32_t *d, unsigned n)
 {
@@ -80,35 +78,54 @@ static int load_vb(RVModel *m, const uint32_t *d, unsigned n)
     return 0;
 }
 static float half_float(unsigned v);
+static unsigned psc_dwords(unsigned type)
+{
+    switch (type) {
+    case RV_PSC_FLOAT1:
+    case RV_PSC_FLOAT2:
+    case RV_PSC_FLOAT3:
+    case RV_PSC_FLOAT4:
+        return type - RV_PSC_FLOAT1 + 1;
+    case RV_PSC_BYTE:
+    case RV_PSC_D3DCOLOR:
+    case RV_PSC_SHORT2:
+    case RV_PSC_HALF2:
+        return 1;
+    case RV_PSC_SHORT4:
+    case RV_PSC_HALF4:
+        return 2;
+    default:
+        return 0;
+    }
+}
+static bool attribute(RVModel *m, unsigned i, unsigned index, unsigned size,
+                      uint8_t *raw)
+{
+    if (i >= m->vb_count || m->vb[i].size != size) {
+        return false;
+    }
+    return rv_mc_read(m, (uint64_t)m->vb[i].addr +
+                             4ULL * m->vb[i].stride * index,
+                      raw, 4 * size);
+}
 static int fetch(RVModel *m, unsigned index, RVVec in[16])
 {
     memset(in, 0, 16 * sizeof(*in));
-    if (!m->vb_count) {
-        return -1;
-    }
-    for (unsigned i = 0; i < m->vb_count; i++) {
+    bool last = false;
+    for (unsigned i = 0; !last; i++) {
+        if (i >= 16) {
+            return -1;
+        }
         unsigned psc = (R(m, RV_PSC0 + 4 * (i / 2)) >> (16 * (i & 1))) & 65535u;
         unsigned swz =
             (R(m, RV_PSC_EXT0 + 4 * (i / 2)) >> (16 * (i & 1))) & 65535u;
         unsigned type = psc & 15, dest = (psc >> 8) & 31;
-        bool last = !!(psc & RV_PSC_LAST);
-        if (dest >= 16 || (psc & (15u << 4)) ||
-            last != (i + 1 == m->vb_count)) {
-            return -1;
-        }
-        unsigned size = type <= 3 ? type + 1
-                        : (type == RV_PSC_BYTE || type == RV_PSC_D3DCOLOR ||
-                           type == RV_PSC_SHORT2 || type == RV_PSC_HALF2)
-                            ? 1
-                        : (type == RV_PSC_SHORT4 || type == RV_PSC_HALF4) ? 2
-                                                                          : 0;
-        if (!size || m->vb[i].size != size) {
-            return -1;
-        }
-        uint64_t a;
-        if (!gpu_addr(m,
-                      (uint64_t)m->vb[i].addr + 4ULL * m->vb[i].stride * index,
-                      4 * size, &a)) {
+        last = !!(psc & RV_PSC_LAST);
+        unsigned size = psc_dwords(type);
+        uint8_t raw[16];
+        if (dest >= 16 || (psc & (15u << 4)) || !size ||
+            last != (i + 1 == m->vb_count) ||
+            !attribute(m, i, index, size, raw)) {
             return -1;
         }
         RVVec v = { { 0, 0, 0, 1 } };
@@ -117,7 +134,7 @@ static int fetch(RVModel *m, unsigned index, RVVec in[16])
                 return -1;
             }
             for (unsigned j = 0; j < size; j++) {
-                v.v[j] = fp32(u32(m->vram + a + 4 * j));
+                v.v[j] = fp32(u32(raw + 4 * j));
             }
         } else if (type == RV_PSC_SHORT2 || type == RV_PSC_SHORT4 ||
                    type == RV_PSC_HALF2 || type == RV_PSC_HALF4) {
@@ -127,8 +144,7 @@ static int fetch(RVModel *m, unsigned index, RVVec in[16])
                 return -1;
             }
             for (unsigned j = 0; j < 2 * size; j++) {
-                int x = m->vram[a + 2 * j] | (unsigned)m->vram[a + 2 * j + 1]
-                                                 << 8;
+                int x = raw[2 * j] | (unsigned)raw[2 * j + 1] << 8;
                 if (fp) {
                     v.v[j] = half_float(x);
                 } else {
@@ -147,7 +163,7 @@ static int fetch(RVModel *m, unsigned index, RVVec in[16])
                                                         : j == 2 ? 0
                                                                  : j)
                                                      : j;
-                int x = m->vram[a + k];
+                int x = raw[k];
                 bool sig = !!(psc & RV_PSC_SIGNED);
                 if (sig && x >= 128) {
                     x -= 256;
@@ -159,12 +175,12 @@ static int fetch(RVModel *m, unsigned index, RVVec in[16])
             }
         }
         for (unsigned j = 0; j < 4; j++) {
-            unsigned s = (swz >> (3 * j)) & 7;
-            if (s > 5) {
+            unsigned sw = (swz >> (3 * j)) & 7;
+            if (sw > 5) {
                 return -1;
             }
             if (swz & (1u << (12 + j))) {
-                in[dest].v[j] = s < 4 ? v.v[s] : s == 4 ? 0.f : 1.f;
+                in[dest].v[j] = sw < 4 ? v.v[sw] : sw == 4 ? 0.f : 1.f;
             }
         }
     }
@@ -735,7 +751,7 @@ static bool cube_uv(RVVec v, unsigned face, RVVec *uv)
     *uv = (RVVec){ { .5f + .5f * u / d, .5f + .5f * t / d, 0, 0 } };
     return isfinite(uv->v[0]) && isfinite(uv->v[1]);
 }
-static bool texture_sample_level(const RVModel *m, unsigned unit, RVVec coord,
+static bool texture_sample_level(RVModel *m, unsigned unit, RVVec coord,
                                  unsigned level, bool linear, RVVec *out)
 {
     uint32_t f = R(m, RV_TX_FILTER0 + 4 * unit),
@@ -869,11 +885,10 @@ static bool texture_sample_level(const RVModel *m, unsigned unit, RVVec coord,
         footprint = (uint64_t)dxt * block_pitch * ((face_h + 3) / 4);
     }
     offset += (uint64_t)face * footprint;
-    if (pitch < w || offset > UINT32_MAX - R(m, RV_TX_OFFSET + 4 * unit) ||
-        !gpu_addr(m, R(m, RV_TX_OFFSET + 4 * unit) + (uint32_t)offset,
-                  footprint * depth, &base)) {
+    if (pitch < w) {
         return false;
     }
+    base = R(m, RV_TX_OFFSET + 4 * unit) + offset;
     float sx = texture_coordinate(coord.v[0], wrap_s) * w - (linear ? .5f : 0),
           sy = texture_coordinate(coord.v[1], wrap_t) * h - (linear ? .5f : 0);
     float sz = type == RV_TX_COORD_3D
@@ -930,11 +945,16 @@ static bool texture_sample_level(const RVModel *m, unsigned unit, RVVec coord,
                         return false;
                     }
                 } else {
-                    const uint8_t *p =
-                        m->vram + base + (uint64_t)pz * footprint +
-                        (dxt ? (uint64_t)dxt *
-                                   ((uint64_t)(py / 4) * block_pitch + px / 4)
-                             : (uint64_t)bpp * ((uint64_t)py * pitch + px));
+                    uint8_t p[RV_TEXEL_MAX_BYTES];
+                    if (!rv_mc_read(m, base + (uint64_t)pz * footprint +
+                                    (dxt ? (uint64_t)dxt *
+                                     ((uint64_t)(py / 4) * block_pitch +
+                                      px / 4)
+                                     : (uint64_t)bpp *
+                                     ((uint64_t)py * pitch + px)),
+                                    p, dxt ? dxt : bpp)) {
+                        return false;
+                    }
                     if (rgtc) {
                         unsigned index = (py % 4) * 4 + px % 4;
                         tx[0] = rgtc_sample(p, index, !!(f1 & RV_TX_SIGNED_X));
@@ -1000,7 +1020,7 @@ static bool texture_sample_level(const RVModel *m, unsigned unit, RVVec coord,
     *out = (RVVec){ { rgba[0], rgba[1], rgba[2], rgba[3] } };
     return true;
 }
-static bool texture_sample(const RVModel *m, unsigned unit, RVVec coord,
+static bool texture_sample(RVModel *m, unsigned unit, RVVec coord,
                            float rho, RVVec *out)
 {
     uint32_t f = R(m, RV_TX_FILTER0 + 4 * unit),
@@ -1701,16 +1721,13 @@ static bool target_init(RVModel *m, Target *t)
         if (c->pitch <= (unsigned)t->x1 ||
             (aa &&
              (c->bpp != 4 || c->pitch % 4 || format != RV_COLOR_ARGB8888)) ||
-            R(m, RV_RB3D_OFFSET + 4 * i) & 31 ||
-            !gpu_addr(m, R(m, RV_RB3D_OFFSET + 4 * i), c->bpp, &c->base)) {
+            R(m, RV_RB3D_OFFSET + 4 * i) & 31) {
             return false;
         }
+        c->base = R(m, RV_RB3D_OFFSET + 4 * i);
         uint64_t end = aa ? (uint64_t)c->pitch * ((t->y1 + 8) & ~7u) * 16
                           : ((uint64_t)t->y1 * c->pitch + t->x1 + 1) * c->bpp;
         bounds[i] = (c->mask || resolve) ? end : c->bpp;
-        if (bounds[i] > m->vram_size - c->base) {
-            return false;
-        }
         for (unsigned k = 0; k < i; k++) {
             if (c->base <= t->color[k].base
                     ? t->color[k].base - c->base < bounds[i]
@@ -1727,12 +1744,10 @@ static bool target_init(RVModel *m, Target *t)
         unsigned rp = R(m, RV_RB3D_AARESOLVE_PITCH);
         if (t->ncolors != 1 || rp & ~0x3ffeu || rp <= (unsigned)t->x1 ||
             R(m, RV_RB3D_AARESOLVE_OFFSET) & 31 ||
-            !gpu_addr(m, R(m, RV_RB3D_AARESOLVE_OFFSET),
-                      4ULL * ((uint64_t)t->y1 * rp + t->x1 + 1),
-                      &t->resolve_base) ||
             R(m, RV_ZB_CNTL) || R(m, RV_RB3D_CBLEND) || mask != 15) {
             return false;
         }
+        t->resolve_base = R(m, RV_RB3D_AARESOLVE_OFFSET);
         uint64_t dstlen = 4ULL * ((uint64_t)t->y1 * rp + t->x1 + 1),
                  base = t->color[0].base;
         if (base <= t->resolve_base ? t->resolve_base - base < bounds[0]
@@ -1761,14 +1776,7 @@ static bool target_init(RVModel *m, Target *t)
             zpitch <= (unsigned)t->x1 || R(m, RV_ZB_DEPTHOFFSET) & 31) {
             return false;
         }
-        unsigned ha = t->z16 ? 16 : 8;
-        uint64_t zend =
-            aa ? (uint64_t)zpitch * ((t->y1 + ha) & ~(ha - 1)) *
-                     (t->z16 ? 8 : 16)
-               : ((uint64_t)t->y1 * zpitch + t->x1 + 1) * (t->z16 ? 2 : 4);
-        if (!gpu_addr(m, R(m, RV_ZB_DEPTHOFFSET), zend, &t->zbase)) {
-            return false;
-        }
+        t->zbase = R(m, RV_ZB_DEPTHOFFSET);
         t->zpitch = zpitch;
     }
     return true;
@@ -1823,11 +1831,17 @@ static bool depth_stencil(Target *t, int x, int y, unsigned sample, float z,
     if (!(ctrl & 7)) {
         return true;
     }
-    uint8_t *p =
-        m->vram + t->zbase +
+    uint64_t addr =
+        t->zbase +
         (t->samples == 4 ? (t->z16 ? aa_z16_offset(t->zpitch, x, y, sample)
                                    : aa_offset(m, t->zpitch, x, y, sample))
                          : (t->z16 ? 2 : 4) * ((uint64_t)y * t->zpitch + x));
+    uint8_t p[RV_DWORD_BYTES];
+    unsigned bytes = t->z16 ? 2 : 4;
+    if (!rv_mc_read(m, addr, p, bytes)) {
+        t->fault = true;
+        return false;
+    }
     if (t->z16) {
         unsigned old = (unsigned)p[0] | (unsigned)p[1] << 8,
                  zd = (unsigned)(sat(z) * 65535.0 + .5);
@@ -1835,6 +1849,7 @@ static bool depth_stencil(Target *t, int x, int y, unsigned sample, float z,
         if (pass && (ctrl & RV_ZB_DEPTH_WRITE)) {
             p[0] = zd;
             p[1] = zd >> 8;
+            t->fault |= !rv_mc_write(m, addr, p, bytes);
         }
         return pass;
     }
@@ -1861,6 +1876,10 @@ static bool depth_stencil(Target *t, int x, int y, unsigned sample, float z,
         p[1] = zd;
         p[2] = zd >> 8;
         p[3] = zd >> 16;
+    }
+    if ((ctrl & RV_ZB_STENCIL_ENABLE) ||
+        (sp && zp && (ctrl & RV_ZB_DEPTH_WRITE))) {
+        t->fault |= !rv_mc_write(m, addr, p, bytes);
     }
     return sp && zp;
 }
@@ -1964,6 +1983,11 @@ static void color_write(Target *t, unsigned rt, int x, int y, unsigned sample,
     unsigned fmt = R(m, RV_US_OUT_FMT0 + 4 * rt), mask = c->mask,
              dither = R(m, RV_RB3D_DITHER);
     unsigned of = fmt & 31;
+    uint8_t px[RV_TEXEL_MAX_BYTES];
+    if (!rv_mc_read(m, addr, px, c->bpp)) {
+        t->fault = true;
+        return;
+    }
     if (of >= RV_OUT_C16F) {
         unsigned bytes = of <= RV_OUT_C416F ? 2 : 4, n = c->bpp / bytes;
         float src[4] = {0}, dst[4] = {0}, constant[4] = {0};
@@ -1973,7 +1997,7 @@ static void color_write(Target *t, unsigned rt, int x, int y, unsigned sample,
                 unsigned sw = (fmt >> (8 + 2 * j)) & 3;
                 src[j] = out.v[sw ? sw - 1 : 3];
                 uint16_t u;
-                memcpy(&u, m->vram + addr + 2 * j, 2);
+                memcpy(&u, px + 2 * j, 2);
                 dst[j] = half_float(u);
                 unsigned reg =
                     R(m, j < 2 ? RV_R500_BLEND_GB : RV_R500_BLEND_AR);
@@ -1995,11 +2019,12 @@ static void color_write(Target *t, unsigned rt, int x, int y, unsigned sample,
             }
             if (bytes == 2) {
                 uint16_t half = color_half(v);
-                memcpy(m->vram + addr + 2 * j, &half, 2);
+                memcpy(px + 2 * j, &half, 2);
             } else {
-                memcpy(m->vram + addr + 4 * j, &v, 4);
+                memcpy(px + 4 * j, &v, 4);
             }
         }
+        t->fault |= !rv_mc_write(m, addr, px, c->bpp);
         return;
     }
     float src[4], dst[4] = {0, 0, 0, 1}, constant[4];
@@ -2043,7 +2068,7 @@ static void color_write(Target *t, unsigned rt, int x, int y, unsigned sample,
     }
     uint32_t packed = 0;
     for (unsigned j = 0; j < c->bpp; j++) {
-        packed |= (uint32_t)m->vram[addr + j] << (8 * j);
+        packed |= (uint32_t)px[j] << (8 * j);
     }
     for (unsigned j = 0; j < 4; j++) {
         unsigned s = (fmt >> (8 + 2 * j)) & 3;
@@ -2080,8 +2105,9 @@ static void color_write(Target *t, unsigned rt, int x, int y, unsigned sample,
              << shift[j]);
     }
     for (unsigned j = 0; j < c->bpp; j++) {
-        m->vram[addr + j] = packed >> (8 * j);
+        px[j] = packed >> (8 * j);
     }
+    t->fault |= !rv_mc_write(m, addr, px, c->bpp);
 }
 /*
  * Coverage and depth are per-sample. With sample shading disabled the
@@ -2107,19 +2133,23 @@ static bool pixel_samples(Target *t, int x, int y,
          * gamma=1 and alpha-averaging explicitly selected by the driver.
          */
         unsigned sum[4] = {0};
+        uint8_t p[RV_DWORD_BYTES];
         for (unsigned s = 0; s < 4; s++) {
-            const uint8_t *p = m->vram + t->color[0].base +
-                               aa_offset(m, t->color[0].pitch, x, y, s);
+            if (!rv_mc_read(m, t->color[0].base +
+                            aa_offset(m, t->color[0].pitch, x, y, s),
+                            p, sizeof(p))) {
+                return false;
+            }
             for (unsigned k = 0; k < 4; k++) {
                 sum[k] += p[k];
             }
         }
-        uint8_t *d = m->vram + t->resolve_base +
-                     4ULL * ((uint64_t)y * t->resolve_pitch + x);
         for (unsigned k = 0; k < 4; k++) {
-            d[k] = (sum[k] + 2) / 4;
+            p[k] = (sum[k] + 2) / 4;
         }
-        return true;
+        return rv_mc_write(m, t->resolve_base +
+                           4ULL * ((uint64_t)y * t->resolve_pitch + x),
+                           p, sizeof(p));
     }
     FSOutputs out;
     if (!(rv_r500(m) ? fs500(m, varying, g, &out)
@@ -2139,7 +2169,7 @@ static bool pixel_samples(Target *t, int x, int y,
             }
         }
     }
-    return true;
+    return !t->fault;
 }
 static bool pixel(Target *t, int x, int y,
                   const RVVec varying[RV_RS_MAX_VARYINGS], float z, bool front,
@@ -2412,24 +2442,30 @@ static bool clipped_line(Target *t, Vertex a, Vertex b)
     }
     return true;
 }
-static bool indexed_vertex(RVModel *m, const uint8_t *indices, unsigned size,
-                           unsigned index, Vertex *v)
+static bool indexed_vertex(RVModel *m, const Stream *s, unsigned index,
+                           Vertex *v)
 {
     unsigned id = index;
-    if (indices) {
-        const uint8_t *p = indices + (size_t)size * index;
-        id = size == 4 ? u32(p) : (unsigned)p[0] | (unsigned)p[1] << 8;
+    if (s->indices) {
+        unsigned word = s->index32 ? index : index / RV_INDICES16_PER_DWORD;
+        if (word >= s->index_words) {
+            return false;
+        }
+        unsigned shift = RV_INDEX16_BITS * (index % RV_INDICES16_PER_DWORD);
+        id = s->index32 ? s->indices[word]
+                        : (s->indices[word] >> shift) & RV_INDEX16_MASK;
     }
     if (id < R(m, RV_VF_MIN) || id > R(m, RV_VF_MAX)) {
         return false;
     }
     return vertex(m, id, v);
 }
-static int draw(RVModel *m, uint32_t ctl, const uint8_t *indices, unsigned size)
+static int draw(RVModel *m, uint32_t ctl, const Stream *s)
 {
     unsigned prim = ctl & 15, n = ctl >> 16;
-    unsigned mode = indices ? (RV_PRIM_INDICES | (size == 4 ? RV_INDEX_32 : 0))
-                            : RV_PRIM_LIST;
+    unsigned mode = s->indices ? RV_PRIM_INDICES |
+                                     (s->index32 ? RV_INDEX_32 : 0)
+                               : RV_PRIM_LIST;
     if ((ctl & 0xfff0) != mode || !n ||
         (prim != RV_PRIM_POINTS && prim != RV_PRIM_TRIANGLES &&
          prim != RV_PRIM_TRIANGLE_STRIP && prim != RV_PRIM_TRIANGLE_FAN &&
@@ -2437,7 +2473,7 @@ static int draw(RVModel *m, uint32_t ctl, const uint8_t *indices, unsigned size)
         (prim == RV_PRIM_LINES && n % 2) ||
         (prim == RV_PRIM_TRIANGLES && n % 3) ||
         R(m, RV_VF_MAX) > RV_MAX_INDEX || R(m, RV_VF_MIN) > R(m, RV_VF_MAX) ||
-        (!indices && (R(m, RV_VF_MIN) || R(m, RV_VF_MAX) < n - 1))) {
+        (!s->indices && (R(m, RV_VF_MIN) || R(m, RV_VF_MAX) < n - 1))) {
         return -1;
     }
     if (prim == RV_PRIM_LINES || prim == RV_PRIM_LINE_STRIP) {
@@ -2475,7 +2511,7 @@ static int draw(RVModel *m, uint32_t ctl, const uint8_t *indices, unsigned size)
     if (prim == RV_PRIM_POINTS) {
         for (unsigned i = 0; i < n; i++) {
             Vertex v;
-            if (!indexed_vertex(m, indices, size, i, &v)) {
+            if (!indexed_vertex(m, s, i, &v)) {
                 return -1;
             }
             bool inside = v.w > 0;
@@ -2521,8 +2557,8 @@ static int draw(RVModel *m, uint32_t ctl, const uint8_t *indices, unsigned size)
         unsigned step = prim == RV_PRIM_LINES ? 2 : 1;
         for (unsigned i = 0; i + 1 < n; i += step) {
             Vertex a, b;
-            if (!indexed_vertex(m, indices, size, i, &a) ||
-                !indexed_vertex(m, indices, size, i + 1, &b) ||
+            if (!indexed_vertex(m, s, i, &a) ||
+                !indexed_vertex(m, s, i + 1, &b) ||
                 !clipped_line(&t, a, b)) {
                 return -1;
             }
@@ -2531,7 +2567,7 @@ static int draw(RVModel *m, uint32_t ctl, const uint8_t *indices, unsigned size)
         for (unsigned i = 0; i < n; i += 3) {
             Vertex v[3];
             for (unsigned j = 0; j < 3; j++) {
-                if (!indexed_vertex(m, indices, size, i + j, &v[j])) {
+                if (!indexed_vertex(m, s, i + j, &v[j])) {
                     return -1;
                 }
             }
@@ -2541,12 +2577,12 @@ static int draw(RVModel *m, uint32_t ctl, const uint8_t *indices, unsigned size)
         }
     } else if (n >= 3) {
         Vertex a, b, c;
-        if (!indexed_vertex(m, indices, size, 0, &a) ||
-            !indexed_vertex(m, indices, size, 1, &b)) {
+        if (!indexed_vertex(m, s, 0, &a) ||
+            !indexed_vertex(m, s, 1, &b)) {
             return -1;
         }
         for (unsigned i = 2; i < n; i++) {
-            if (!indexed_vertex(m, indices, size, i, &c) ||
+            if (!indexed_vertex(m, s, i, &c) ||
                 !(prim == RV_PRIM_TRIANGLE_FAN ? clipped_triangle(&t, a, b, c)
                   : (i & 1) ? clipped_triangle(&t, a, c, b)
                             : clipped_triangle(&t, a, b, c))) {
@@ -2566,8 +2602,9 @@ int rv_draw_packet(RVModel *m, unsigned op, const uint32_t *d, unsigned n)
         return load_vb(m, d, n);
     }
     if (op == RV_3D_DRAW_VBUF_2 && n == 1) {
+        Stream s = { 0 };
         R(m, RV_VF_CNTL) = d[0];
-        return draw(m, d[0], NULL, 0);
+        return draw(m, d[0], &s);
     }
     if (op == RV_3D_DRAW_INDX_2 && n == 1) {
         if (m->pending_index_draw || !(d[0] >> 16) ||
@@ -2583,12 +2620,23 @@ int rv_draw_packet(RVModel *m, unsigned op, const uint32_t *d, unsigned n)
         m->pending_index_draw = 0;
         unsigned size = ctl & RV_INDEX_32 ? 4 : 2, count = ctl >> 16,
                  words = (count * size + 3) / 4;
-        uint64_t addr;
-        if (d[0] != RV_INDEX_PORT || (d[1] & 3) || d[2] != words ||
-            !gpu_addr(m, d[1], 4ULL * words, &addr)) {
+        Stream s = {
+            .indices = m->index_words,
+            .index_words = words,
+            .index32 = !!(ctl & RV_INDEX_32),
+        };
+        if (d[0] != RV_INDEX_PORT || (d[1] & 3) || d[2] != words) {
             return -1;
         }
-        return draw(m, ctl, m->vram + addr, size);
+        for (unsigned i = 0; i < words; i++) {
+            uint8_t w[RV_DWORD_BYTES];
+            if (!rv_mc_read(m, d[1] + (uint64_t)RV_DWORD_BYTES * i, w,
+                            sizeof(w))) {
+                return -1;
+            }
+            m->index_words[i] = rv_ld(w, sizeof(w));
+        }
+        return draw(m, ctl, &s);
     }
     return -1;
 }
