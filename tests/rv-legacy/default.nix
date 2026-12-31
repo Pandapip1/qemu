@@ -44,11 +44,23 @@ let
   kernel = pkgs.linux;
   modDir = "${kernel.modules}/lib/modules/${kernel.modDirVersion}";
   busybox = pkgs.pkgsStatic.busybox;
+  cs = pkgs.pkgsStatic.stdenv.mkDerivation {
+    name = "rv-legacy-cs";
+    src = ./cs.c;
+    dontUnpack = true;
+    buildPhase = ''
+      $CC -O2 -Wall -Wextra -Werror -I${pkgs.linuxHeaders}/include -o rvcs $src
+    '';
+    installPhase = ''
+      install -Dm755 rvcs $out/bin/rvcs
+    '';
+  };
   initrd = pkgs.runCommand "rv-legacy-radeon-initrd.cpio.gz" {
     nativeBuildInputs = [ pkgs.kmod pkgs.xz pkgs.zstd pkgs.cpio ];
   } ''
     mkdir -p root/bin root/dev root/proc root/sys root/lib/modules root/lib/firmware/radeon
     cp ${busybox}/bin/busybox root/bin/busybox
+    cp ${cs}/bin/rvcs root/bin/rvcs
     for applet in sh mount insmod dmesg poweroff cat; do ln -s busybox root/bin/$applet; done
     mkdir -p tree/lib/modules
     ln -s ${modDir} tree/lib/modules/${kernel.modDirVersion}
@@ -76,14 +88,14 @@ pkgs.runCommand "rv-legacy-radeon-${deviceId}" {
   mkdir $out
   status=0
   fail() {
-    echo "rv-legacy radeon bring-up FAILED: $1" >&2
+    echo "rv-legacy radeon FAILED: $1" >&2
     cat $out/console.log $out/qemu.log >&2
     exit 1
   }
   timeout ${toString timeoutSeconds} qemu-system-x86_64 -machine ${machine} -accel kvm -cpu host -smp 2 -m 1024 \
     -nodefaults -display none -no-reboot \
     -kernel ${kernel}/bzImage -initrd ${initrd} \
-    -append "console=ttyS0 rdinit=/init panic=-1 loglevel=7 drm.debug=0" \
+    -append "console=ttyS0 rdinit=/init panic=-1 loglevel=7 drm.debug=0 rvcs=${family}" \
     -device rv-legacy,addr=05.0,device-id=${deviceId}${vramArg} \
     -d guest_errors -D $out/qemu.log \
     -serial file:$out/console.log || status=$?
@@ -94,5 +106,8 @@ pkgs.runCommand "rv-legacy-radeon-${deviceId}" {
   grep -q 'ring test succeeded' $out/console.log || fail "ring test did not succeed"
   grep -q 'ib test succeeded' $out/console.log || fail "IB test did not succeed"
   ! grep -q 'Disabling GPU acceleration' $out/console.log || fail "acceleration was disabled"
+  grep -q 'rv-legacy cs: PASS' $out/console.log || fail "the CS did not render the expected pixels"
+  grep -q 'rv-legacy cs: exit 0' $out/console.log || fail "the CS program failed"
+  ! grep -q 'GPU lockup' $out/console.log || fail "radeon detected a GPU lockup"
   [ ! -s $out/qemu.log ] || fail "the model reported guest errors"
 ''
